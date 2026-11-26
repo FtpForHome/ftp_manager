@@ -55,11 +55,10 @@ class _FtpManagerHomePageState extends State<FtpManagerHomePage>
   bool _hasNotificationPermission = true;
   bool _isScanning = false;
   bool _isSending = false;
+  bool _isPolling = false;
   String? _authError;
   int _consecutivePollFailures = 0;
-  DateTime _lastHttpPollAt = DateTime.fromMillisecondsSinceEpoch(0);
 
-  StreamSubscription<ReceiverBeacon>? _beaconSub;
   Timer? _pollTimer;
   Timer? _autoScanTimer;
 
@@ -73,12 +72,10 @@ class _FtpManagerHomePageState extends State<FtpManagerHomePage>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
-    _beaconSub?.cancel();
     _pollTimer?.cancel();
     _autoScanTimer?.cancel();
     _urlController.dispose();
     _filenameController.dispose();
-    unawaited(_client.dispose());
     super.dispose();
   }
 
@@ -105,12 +102,9 @@ class _FtpManagerHomePageState extends State<FtpManagerHomePage>
       _hasNotificationPermission = hasPermission;
     });
 
-    _beaconSub = _client.beacons.listen(_onBeaconReceived);
-    await _client.startDiscoveryListener();
-
     if (_config.serverIp != null && _config.serverIp!.isNotEmpty) {
       unawaited(_pollReceiverNow());
-    } else {
+    } else if (_config.password.isNotEmpty) {
       _autoScanTimer = Timer(const Duration(seconds: 4), () {
         if (mounted && _receiver == null && !_isScanning) {
           unawaited(_scanNetwork());
@@ -119,7 +113,7 @@ class _FtpManagerHomePageState extends State<FtpManagerHomePage>
     }
 
     _pollTimer = Timer.periodic(
-      const Duration(seconds: 5),
+      const Duration(seconds: 10),
       (_) => unawaited(_pollReceiverNow()),
     );
   }
@@ -142,101 +136,147 @@ class _FtpManagerHomePageState extends State<FtpManagerHomePage>
     }
   }
 
-  void _onBeaconReceived(ReceiverBeacon beacon) {
-    final configChanged =
-        _config.serverIp != beacon.ip || _config.port != beacon.port;
-    if (configChanged) {
-      _config = _config.copyWith(serverIp: beacon.ip, port: beacon.port);
-      unawaited(_platform.saveConfig(_config));
-    }
-
-    _consecutivePollFailures = 0;
-
-    final existing = _receiver;
-    final nextBattery = beacon.batteryLevel ?? existing?.batteryLevel;
-    final nextCharging = beacon.batteryLevel != null
-        ? beacon.isCharging
-        : (existing?.isCharging ?? false);
-
-    if (mounted) {
-      setState(() {
-        _authError = null;
-        _receiver = ReceiverStatus(
-          ip: beacon.ip,
-          port: beacon.port,
-          deviceName: beacon.deviceName,
-          isOnline: true,
-          lastSeen: DateTime.now(),
-          batteryLevel: nextBattery,
-          isCharging: nextCharging,
-          statusText: existing?.statusText ?? 'Discovered on Wi-Fi',
-          isDownloading: beacon.isDownloading,
-          activeFile: existing?.activeFile,
-          progress: existing?.progress,
-        );
-      });
-    }
-
-    if (beacon.batteryLevel != null) {
-      unawaited(
-        _evaluateBatteryAlerts(beacon.batteryLevel!, beacon.isCharging),
-      );
-    }
-
-    if (DateTime.now().difference(_lastHttpPollAt) >=
-        const Duration(seconds: 3)) {
-      unawaited(_pollReceiverNow());
-    }
-  }
-
   Future<void> _pollReceiverNow() async {
+    if (_isPolling || _config.username.isEmpty || _config.password.isEmpty) {
+      return;
+    }
     final ip = _receiver?.ip ?? _config.serverIp;
     final port = _receiver?.port ?? _config.port;
     if (ip == null || ip.isEmpty) return;
 
-    _lastHttpPollAt = DateTime.now();
+    _isPolling = true;
     try {
-      final status = await _client.fetchStatus(
+      var status = await _client.fetchStatus(
         ip: ip,
         port: port,
-        pin: _config.pin,
+        username: _config.username,
+        password: _config.password,
       );
       _consecutivePollFailures = 0;
+      var refreshedHistory = _history;
+      var historyChanged = false;
+      DownloadJobStatus? runningJob;
+      for (var index = 0; index < refreshedHistory.length; index++) {
+        final item = refreshedHistory[index];
+        if (item.jobId == null ||
+            !(item.state == DownloadRequestState.queued ||
+                item.state == DownloadRequestState.running ||
+                item.state == DownloadRequestState.accepted)) {
+          continue;
+        }
+        try {
+          final result = await _client.fetchJobStatus(
+            ip: ip,
+            port: status.port,
+            username: _config.username,
+            password: _config.password,
+            jobId: item.jobId!,
+          );
+          if (result == null) continue;
+          final nextState = switch (result.status) {
+            'queued' => DownloadRequestState.queued,
+            'running' => DownloadRequestState.running,
+            'completed' => DownloadRequestState.completed,
+            'failed' => DownloadRequestState.failed,
+            _ => item.state,
+          };
+          final updated = item.copyWith(
+            state: nextState,
+            message: result.message,
+            downloadedBytes: result.downloadedBytes,
+            totalBytes: result.totalBytes,
+          );
+          if (updated.state != item.state ||
+              updated.message != item.message ||
+              updated.downloadedBytes != item.downloadedBytes ||
+              updated.totalBytes != item.totalBytes) {
+            refreshedHistory = [...refreshedHistory];
+            refreshedHistory[index] = updated;
+            historyChanged = true;
+          }
+          if (nextState == DownloadRequestState.running) {
+            runningJob ??= result;
+          }
+        } on Exception {
+          // A job result may not be available until the server queues it.
+        }
+      }
+      if (runningJob != null) {
+        final matchingItem = refreshedHistory.firstWhere(
+          (item) => item.jobId == runningJob!.id,
+        );
+        status = status.copyWith(
+          isDownloading: true,
+          activeFile: runningJob.fileName ??
+              matchingItem.customFilename ??
+              runningJob.id,
+          progress: runningJob.progress,
+        );
+      } else {
+        status = status.copyWith(
+          isDownloading: false,
+          clearActiveFile: true,
+          clearProgress: true,
+        );
+      }
+      if (_config.port != status.port) {
+        _config = _config.copyWith(port: status.port);
+        unawaited(_platform.saveConfig(_config));
+      }
       if (!mounted) return;
       setState(() {
         _authError = null;
         _receiver = status;
+        if (historyChanged) _history = refreshedHistory;
       });
+      if (historyChanged) unawaited(_platform.saveHistory(refreshedHistory));
       if (status.batteryLevel != null) {
         unawaited(
           _evaluateBatteryAlerts(status.batteryLevel!, status.isCharging),
         );
       }
-    } on HttpException catch (e) {
+    } on FtpAuthenticationException catch (error) {
       if (!mounted) return;
       setState(() {
-        _authError = e.message;
+        _authError = error.message;
       });
+    } on FtpException catch (error) {
+      _pollFailure(error.message);
+    } on SocketException catch (error) {
+      _pollFailure(error.message);
+    } on TimeoutException {
+      _pollFailure('FTP server did not respond in time.');
     } catch (_) {
-      _consecutivePollFailures++;
-      if (_consecutivePollFailures >= 2 && mounted && _receiver != null) {
-        setState(() {
-          _receiver = _receiver!.copyWith(
-            isOnline: false,
-            statusText: 'Receiver offline / unreachable on Wi-Fi',
-          );
-        });
-      }
+      _pollFailure('Could not read FTP server status.');
+    } finally {
+      _isPolling = false;
+    }
+  }
+
+  void _pollFailure(String message) {
+    _consecutivePollFailures++;
+    if (_consecutivePollFailures >= 2 && mounted && _receiver != null) {
+      setState(() {
+        _receiver = _receiver!.copyWith(
+          isOnline: false,
+          statusText: 'FTP server unreachable: $message',
+        );
+      });
     }
   }
 
   Future<void> _scanNetwork() async {
     if (_isScanning) return;
+    if (_config.username.isEmpty || _config.password.isEmpty) {
+      _showSnackBar('Enter the FTP username and password in Connection Settings.');
+      return;
+    }
     setState(() => _isScanning = true);
     try {
       final found = await _client.scanSubnetForReceiver(
         port: _config.port,
-        pin: _config.pin,
+        username: _config.username,
+        password: _config.password,
       );
       if (!mounted) return;
       if (found != null) {
@@ -257,10 +297,10 @@ class _FtpManagerHomePageState extends State<FtpManagerHomePage>
           'No ftp_server phone found on Wi-Fi. Check both phones are on the same Wi-Fi or set IP manually.',
         );
       }
-    } on HttpException catch (e) {
+    } on FtpAuthenticationException catch (error) {
       if (mounted) {
-        setState(() => _authError = e.message);
-        _showSnackBar(e.message);
+        setState(() => _authError = error.message);
+        _showSnackBar(error.message);
       }
     } finally {
       if (mounted) {
@@ -322,8 +362,12 @@ class _FtpManagerHomePageState extends State<FtpManagerHomePage>
     final port = _receiver?.port ?? _config.port;
     if (ip == null || ip.isEmpty) {
       _showSnackBar(
-        'No ftp_server phone connected yet. Tap Scan Wi-Fi or enter its IP.',
+        'No FTP server connected yet. Tap Scan Wi-Fi or enter its IP.',
       );
+      return;
+    }
+    if (_config.username.isEmpty || _config.password.isEmpty) {
+      _showSnackBar('Enter the FTP username and password in Connection Settings.');
       return;
     }
 
@@ -335,7 +379,8 @@ class _FtpManagerHomePageState extends State<FtpManagerHomePage>
       final result = await _client.sendDownload(
         ip: ip,
         port: port,
-        pin: _config.pin,
+        username: _config.username,
+        password: _config.password,
         url: url,
         customFilename: customName.isEmpty ? null : customName,
       );
@@ -345,9 +390,10 @@ class _FtpManagerHomePageState extends State<FtpManagerHomePage>
         customFilename: customName.isEmpty ? null : customName,
         sentAt: DateTime.now(),
         state: result.ok
-            ? DownloadRequestState.accepted
+            ? DownloadRequestState.queued
             : DownloadRequestState.failed,
         message: result.message,
+        jobId: result.jobId,
       );
 
       final updatedHistory = [item, ..._history].take(25).toList();
@@ -380,7 +426,8 @@ class _FtpManagerHomePageState extends State<FtpManagerHomePage>
     final portController = TextEditingController(
       text: '${_receiver?.port ?? _config.port}',
     );
-    final pinController = TextEditingController(text: _config.pin);
+    final usernameController = TextEditingController(text: _config.username);
+    final passwordController = TextEditingController(text: _config.password);
 
     final saved = await showDialog<ManagerConfig>(
       context: context,
@@ -403,21 +450,33 @@ class _FtpManagerHomePageState extends State<FtpManagerHomePage>
               TextField(
                 controller: portController,
                 decoration: const InputDecoration(
-                  labelText: 'HTTP Port',
-                  hintText: '8085',
+                  labelText: 'FTP Control Port',
+                  hintText: '2121 (alternate 2122)',
                   border: OutlineInputBorder(),
                 ),
                 keyboardType: TextInputType.number,
               ),
               const SizedBox(height: 12),
               TextField(
-                controller: pinController,
+                controller: usernameController,
                 decoration: const InputDecoration(
-                  labelText: 'Shared PIN',
-                  hintText: '482910',
+                  labelText: 'FTP Username',
+                  hintText: 'ftp',
                   border: OutlineInputBorder(),
                 ),
-                keyboardType: TextInputType.number,
+                textCapitalization: TextCapitalization.none,
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: passwordController,
+                decoration: const InputDecoration(
+                  labelText: 'FTP Password',
+                  helperText: 'Shown in the FTP Server app settings.',
+                  border: OutlineInputBorder(),
+                ),
+                obscureText: true,
+                autocorrect: false,
+                enableSuggestions: false,
               ),
             ],
           ),
@@ -430,15 +489,19 @@ class _FtpManagerHomePageState extends State<FtpManagerHomePage>
           FilledButton(
             onPressed: () {
               final ip = ipController.text.trim();
-              final port =
-                  int.tryParse(portController.text.trim()) ??
-                  ReceiverClient.defaultHttpPort;
-              final pin = pinController.text.trim();
+              final port = int.tryParse(portController.text.trim());
+              if (port == null || port < 1 || port > 65535) {
+                _showSnackBar('Enter a valid FTP control port (1–65535).');
+                return;
+              }
               Navigator.of(ctx).pop(
                 ManagerConfig(
                   serverIp: ip.isEmpty ? null : ip,
                   port: port,
-                  pin: pin.isEmpty ? '482910' : pin,
+                  username: usernameController.text.trim().isEmpty
+                      ? 'ftp'
+                      : usernameController.text.trim(),
+                  password: passwordController.text,
                 ),
               );
             },
@@ -450,7 +513,8 @@ class _FtpManagerHomePageState extends State<FtpManagerHomePage>
 
     ipController.dispose();
     portController.dispose();
-    pinController.dispose();
+    usernameController.dispose();
+    passwordController.dispose();
 
     if (saved == null) return;
     _batteryAlerts.reset();
@@ -459,14 +523,20 @@ class _FtpManagerHomePageState extends State<FtpManagerHomePage>
     setState(() {
       _config = saved;
       _authError = null;
-      if (saved.serverIp != null) {
+      if (saved.serverIp != null && saved.serverIp == _receiver?.ip) {
         _receiver = _receiver?.copyWith(
           ip: saved.serverIp,
           port: saved.port,
         );
+      } else {
+        _receiver = null;
       }
     });
-    unawaited(_pollReceiverNow());
+    if (saved.serverIp != null) {
+      unawaited(_pollReceiverNow());
+    } else if (saved.password.isNotEmpty) {
+      unawaited(_scanNetwork());
+    }
   }
 
   void _showSnackBar(String message) {
@@ -608,7 +678,7 @@ class _FtpManagerHomePageState extends State<FtpManagerHomePage>
         subtitle: Text(error),
         trailing: TextButton(
           onPressed: _openConnectionSettings,
-          child: const Text('Fix PIN'),
+          child: const Text('Fix FTP Login'),
         ),
       ),
     );
@@ -667,7 +737,7 @@ class _FtpManagerHomePageState extends State<FtpManagerHomePage>
                       Text(
                         ip != null && ip.isNotEmpty
                             ? '$ip:$port'
-                            : 'Searching on local Wi-Fi (UDP 41234)...',
+                            : 'Searching local Wi-Fi FTP ports 2121/2122...',
                         style: theme.textTheme.bodySmall?.copyWith(
                           color: theme.colorScheme.onSurfaceVariant,
                         ),
@@ -751,7 +821,9 @@ class _FtpManagerHomePageState extends State<FtpManagerHomePage>
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      receiver.statusText,
+                        receiver.isDownloading
+                            ? 'Downloading ${receiver.activeFile ?? 'a file'}'
+                            : receiver.statusText,
                       style: theme.textTheme.bodySmall,
                     ),
                     if (receiver.isDownloading && receiver.progress != null) ...[
@@ -787,7 +859,7 @@ class _FtpManagerHomePageState extends State<FtpManagerHomePage>
               ),
               const SizedBox(height: 4),
               Text(
-                'Direct video URL will download directly onto the ftp_server phone over Wi-Fi.',
+                'The link is sent as an FTP job; the server downloads it into its selected folder.',
                 style: theme.textTheme.bodySmall?.copyWith(
                   color: theme.colorScheme.onSurfaceVariant,
                 ),
@@ -876,37 +948,63 @@ class _FtpManagerHomePageState extends State<FtpManagerHomePage>
           )
         else
           ..._history.map((item) {
-            final accepted = item.state == DownloadRequestState.accepted;
+            final failed = item.state == DownloadRequestState.failed;
+            final completed = item.state == DownloadRequestState.completed;
+            final running = item.state == DownloadRequestState.running;
+            final stateColor = failed
+                ? theme.colorScheme.error
+                : completed
+                ? Colors.green
+                : theme.colorScheme.primary;
+            final stateIcon = failed
+                ? Icons.error_outline
+                : completed
+                ? Icons.check_circle_outline
+                : running
+                ? Icons.downloading
+                : Icons.schedule;
             final timeStr =
                 '${item.sentAt.hour.toString().padLeft(2, '0')}:'
                 '${item.sentAt.minute.toString().padLeft(2, '0')}';
             return Card(
               margin: const EdgeInsets.only(bottom: 8),
               child: ListTile(
-                leading: Icon(
-                  accepted ? Icons.check_circle_outline : Icons.error_outline,
-                  color: accepted ? Colors.green : theme.colorScheme.error,
-                ),
+                leading: Icon(stateIcon, color: stateColor),
                 title: Text(
                   item.customFilename ?? item.url,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                 ),
                 subtitle: Text(
-                  '${item.message} • $timeStr\n${item.url}',
+                  '${item.state.name.toUpperCase()} • ${item.message} • $timeStr\n${item.url}',
                   maxLines: 2,
                   overflow: TextOverflow.ellipsis,
                 ),
                 isThreeLine: true,
-                trailing: IconButton(
-                  tooltip: 'Reuse URL',
-                  icon: const Icon(Icons.replay),
-                  onPressed: () {
-                    _urlController.text = item.url;
-                    if (item.customFilename != null) {
-                      _filenameController.text = item.customFilename!;
-                    }
-                  },
+                trailing: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (item.totalBytes > 0 &&
+                        (running || item.state == DownloadRequestState.queued))
+                      SizedBox(
+                        width: 42,
+                        child: Text(
+                          '${(item.downloadedBytes * 100 ~/ item.totalBytes).clamp(0, 100)}%',
+                          textAlign: TextAlign.end,
+                          style: theme.textTheme.labelMedium,
+                        ),
+                      ),
+                    IconButton(
+                      tooltip: 'Reuse URL',
+                      icon: const Icon(Icons.replay),
+                      onPressed: () {
+                        _urlController.text = item.url;
+                        if (item.customFilename != null) {
+                          _filenameController.text = item.customFilename!;
+                        }
+                      },
+                    ),
+                  ],
                 ),
               ),
             );
